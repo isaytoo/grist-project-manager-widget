@@ -5,7 +5,7 @@
 // Version affichée à côté du titre et en pied de page. À incrémenter en même
 // temps que le ?v= de index.html : si les deux divergent, l'interface annonce
 // une version que le navigateur n'a pas forcément chargée.
-var WIDGET_VERSION = 'v143';
+var WIDGET_VERSION = 'v144';
 function showWidgetVersion() {
   ['widget-version', 'widget-version-footer'].forEach(function (id) {
     var el = document.getElementById(id);
@@ -1874,7 +1874,39 @@ function restoreActiveTab() {
 // INIT — CREATE TABLES IF NEEDED
 // =============================================================================
 
+// v144 : Grist ajoute une page au menu pour chaque table créée ; celles des tables du widget sont
+// retirées (les tables restent, dans « Données brutes »). Une page complétée d'autres vues n'est pas touchée.
+async function retirerPagesAuto(tableIds) {
+  if (!tableIds || !tableIds.length) return;
+  try {
+    var r = await Promise.all([grist.docApi.fetchTable('_grist_Tables'), grist.docApi.fetchTable('_grist_Views_section'), grist.docApi.fetchTable('_grist_Views')]);
+    var tb = r[0], vs = r[1], vw = r[2], vues = [];
+    var refs = tableIds.map(function(t) { return tb.id[tb.tableId.indexOf(t)]; });
+    vw.id.forEach(function(vid, i) {
+      if (tableIds.indexOf(vw.name[i]) === -1) return;
+      var secs = vs.id.filter(function(_, j) { return vs.parentId[j] === vid; });
+      if (secs.length && secs.every(function(sid) { return refs.indexOf(vs.tableRef[vs.id.indexOf(sid)]) !== -1; })) vues.push(vid);
+    });
+    if (vues.length) await grist.docApi.applyUserActions([['BulkRemoveRecord', '_grist_Views', vues]]);
+  } catch (e) { /* les pages restent : sans gravité */ }
+}
+
 async function ensureTables() {
+  var avant = [];
+  try { avant = await grist.docApi.listTables(); } catch (e) { /* lecture impossible */ }
+  await ensureTablesBrut();
+  try {
+    var apres = await grist.docApi.listTables();
+    var creees = apres.filter(function(t) { return avant.indexOf(t) === -1; });
+    // Les colonnes ajoutées au fil des versions (RACI, prolongation…) ne le sont qu'aux tables qui existaient déjà :
+    // une table créée à l'instant ne les recevait pas (sur un document neuf, « Nouvelle tâche » échouait sur
+    // Auto_Extend). Un second passage, les tables existant désormais, les ajoute.
+    if (creees.length) await ensureTablesBrut();
+    await retirerPagesAuto(creees);
+  } catch (e) { /* sans gravité */ }
+}
+
+async function ensureTablesBrut() {
   try {
     var existingTables = await grist.docApi.listTables();
 
@@ -2168,20 +2200,15 @@ async function ensureTables() {
         ['tag_color', TAGS_TABLE, 'Color', 'Couleur', false, 'Color']
       ];
       
-      var configRecords = [];
-      for (var i = 0; i < defaultConfig.length; i++) {
-        configRecords.push({
-          Config_Key: defaultConfig[i][0],
-          Table_Name: defaultConfig[i][1],
-          Column_Name: defaultConfig[i][2],
-          Display_Label: defaultConfig[i][3],
-          Required: defaultConfig[i][4],
-          Default_Value: defaultConfig[i][5]
-        });
-      }
-      
+      // BulkAddRecord attend les valeurs par colonne ({ Colonne: [v1, v2…] }), pas une liste de lignes : sous cette
+      // forme, Grist refusait l'action et la création des tables s'arrêtait là sur un document neuf (réglages,
+      // notifications, journal et vues manquaient).
+      var configColonnes = {};
+      ['Config_Key', 'Table_Name', 'Column_Name', 'Display_Label', 'Required', 'Default_Value'].forEach(function(col, j) {
+        configColonnes[col] = defaultConfig.map(function(ligne) { return ligne[j]; });
+      });
       await grist.docApi.applyUserActions([
-        ['BulkAddRecord', CONFIG_TABLE, configRecords.map(function() { return null; }), configRecords]
+        ['BulkAddRecord', CONFIG_TABLE, defaultConfig.map(function() { return null; }), configColonnes]
       ]);
     }
 
@@ -11587,92 +11614,52 @@ if (!isInsideGrist()) {
   (async function() {
     await grist.ready({ requiredAccess: 'full' });
 
-    // --- Role detection (Owner / Editor / Viewer) ---
+    // --- Rôle (propriétaire / éditeur / lecteur) et e-mail ---
+    // v144 : la table PM_UserInfo porte deux colonnes que Grist remplit lui-même (formules de
+    // déclenchement user.Email et user.Access) pour qui ajoute une ligne. Le widget ajoute SA ligne, ne lit qu'elle (par
+    // son numéro), puis la retire. Un lecteur ne peut rien ajouter : il n'est pas identifié, et ne prend jamais l'e-mail
+    // d'une autre personne. (L'ancienne méthode, une modification de structure, ne distinguait pas un éditeur d'un
+    // propriétaire : Grist autorise par défaut les éditeurs à modifier la structure.)
     var USER_INFO_TABLE = 'PM_UserInfo';
-    var helperWriteSucceeded = false;
-
-    // Step 1: Ensure helper table with trigger formula user.Email
+    var DECLENCHE = function(f) { return { isFormula: false, formula: f, recalcWhen: 2, recalcDeps: null }; };
     try {
       var tables = await grist.docApi.listTables();
       if (tables.indexOf(USER_INFO_TABLE) === -1) {
         await grist.docApi.applyUserActions([
           ['AddTable', USER_INFO_TABLE, [
-            { id: 'UserEmail', fields: { type: 'Text', label: 'UserEmail' } }
+            { id: 'UserEmail', fields: { type: 'Text', label: 'UserEmail' } },
+            { id: 'UserAccess', fields: { type: 'Text', label: 'UserAccess' } }
           ]]
         ]);
         await grist.docApi.applyUserActions([
-          ['ModifyColumn', USER_INFO_TABLE, 'UserEmail', {
-            isFormula: false,
-            formula: 'user.Email',
-            recalcWhen: 2,
-            recalcDeps: null
-          }]
+          ['ModifyColumn', USER_INFO_TABLE, 'UserEmail', DECLENCHE('user.Email')],
+          ['ModifyColumn', USER_INFO_TABLE, 'UserAccess', DECLENCHE('user.Access')]
         ]);
+        await retirerPagesAuto([USER_INFO_TABLE]);
+      } else {
+        var colonnes = await grist.docApi.fetchTable(USER_INFO_TABLE);
+        if (colonnes && colonnes.UserAccess === undefined) {
+          await grist.docApi.applyUserActions([['AddColumn', USER_INFO_TABLE, 'UserAccess', { type: 'Text', isFormula: false, formula: 'user.Access', recalcWhen: 2 }]]);
+        }
       }
     } catch (e) {
       console.warn('Could not create helper table:', e.message);
     }
-
-    // Step 2: Read current user email via REST API (respects "View As")
+    var monId = null, accesLu = '';
     try {
+      var ajout = await grist.docApi.applyUserActions([['AddRecord', USER_INFO_TABLE, null, {}]]);
+      monId = ajout && ajout.retValues ? ajout.retValues[0] : null;
+    } catch (e) { /* lecteur : il ne peut rien écrire */ }
+    if (monId) {
       try {
-        var existingData = await grist.docApi.fetchTable(USER_INFO_TABLE);
-        var rowIds = (existingData && existingData.id) ? existingData.id : [];
-        var actions = [];
-        for (var r = 0; r < rowIds.length; r++) {
-          actions.push(['RemoveRecord', USER_INFO_TABLE, rowIds[r]]);
-        }
-        actions.push(['AddRecord', USER_INFO_TABLE, null, {}]);
-        await grist.docApi.applyUserActions(actions);
-        helperWriteSucceeded = true;
-      } catch (writeErr) {
-        console.log('Could not refresh row (read-only?):', writeErr.message);
-      }
-
-      var tokenInfo = await grist.docApi.getAccessToken({ readOnly: true });
-      var tableResp = await fetch(tokenInfo.baseUrl + '/tables/' + USER_INFO_TABLE + '/records?auth=' + tokenInfo.token);
-      if (tableResp.ok) {
-        var tableData = await tableResp.json();
-        if (tableData.records && tableData.records.length > 0) {
-          currentUserEmail = tableData.records[0].fields.UserEmail || '';
-        }
-      } else {
-        var userInfoData = await grist.docApi.fetchTable(USER_INFO_TABLE);
-        if (userInfoData && userInfoData.UserEmail && userInfoData.UserEmail.length > 0) {
-          currentUserEmail = userInfoData.UserEmail[0] || '';
-        }
-      }
-    } catch (e) {
-      console.warn('Could not read helper table:', e.message);
+        var lu = await grist.docApi.fetchTable(USER_INFO_TABLE), n = lu.id.indexOf(monId);
+        if (n >= 0) { currentUserEmail = lu.UserEmail[n] || ''; accesLu = (lu.UserAccess && lu.UserAccess[n]) || ''; }
+        // sa ligne seulement (celle d'un collègue qui ouvre au même moment doit rester jusqu'à ce qu'il l'ait lue)
+        await grist.docApi.applyUserActions([['RemoveRecord', USER_INFO_TABLE, monId]]);
+      } catch (e) { console.warn('Could not read helper table:', e.message); }
     }
-
-    // Step 3: Determine role — structure modify test
-    var roleDetected = false;
-    try {
-      await grist.docApi.applyUserActions([
-        ['ModifyColumn', USER_INFO_TABLE, 'UserEmail', {
-          isFormula: false,
-          formula: 'user.Email',
-          recalcWhen: 2,
-          recalcDeps: null
-        }]
-      ]);
-      isOwner = true; isEditor = false; roleDetected = true;
-    } catch (structErr) {
-      if (helperWriteSucceeded) {
-        isOwner = false; isEditor = true; roleDetected = true;
-      } else {
-        isOwner = false; isEditor = false; roleDetected = true;
-      }
-    }
-
-    if (!roleDetected) {
-      if (helperWriteSucceeded) {
-        isOwner = false; isEditor = true;
-      } else {
-        isOwner = false; isEditor = false;
-      }
-    }
+    isOwner = accesLu === 'owners';
+    isEditor = !!monId && !isOwner;
     console.log('Role detection — isOwner:', isOwner, 'isEditor:', isEditor, 'email:', currentUserEmail);
 
     loadDarkModePreference();
